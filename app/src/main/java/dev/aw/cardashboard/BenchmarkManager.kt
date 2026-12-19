@@ -67,8 +67,10 @@ class BenchmarkManager {
     }
     @Synchronized fun connected(now: Long) { recent.clear(); liveStart = now }
     @Synchronized fun record(sample: RequestSample) {
+        if (recent.size == 4096) recent.removeFirst()
         recent.addLast(sample)
         while (recent.isNotEmpty() && recent.first().completedNs < sample.completedNs - 5_000_000_000L) recent.removeFirst()
+        if (runStart != null && measured.size >= 32768) stop(sample.completedNs, "標本上限")
         runStart?.let { if (sample.sentNs >= it && sample.completedNs <= it + 30_000_000_000L) measured.add(sample) }
     }
     @Synchronized fun stop(now: Long, reason: String = "手動停止") {

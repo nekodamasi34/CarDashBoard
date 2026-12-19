@@ -7,6 +7,11 @@ object CanMonitorSetup {
     suspend fun apply(ecuVerified: Boolean, exchange: suspend (String) -> String,
         record: (CommandDiagnostic) -> Unit, partialResponse: () -> String = { "" }) {
         check(ecuVerified) { "0100 ECU確認が必要です" }
+        configure(exchange, record, partialResponse)
+    }
+
+    suspend fun configure(exchange: suspend (String) -> String, record: (CommandDiagnostic) -> Unit,
+        partialResponse: () -> String = { "" }) {
         for (setting in commands) {
             val result = try {
                 AdapterDiagnostics.classify(setting, exchange(setting) + ">")

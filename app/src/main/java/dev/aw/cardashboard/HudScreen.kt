@@ -45,10 +45,10 @@ fun HudScreen(data: DashboardState, onExit: () -> Unit = {},
     var seconds by remember { mutableStateOf<Int?>(5) }
     var unlimitedWarning by remember { mutableStateOf(false) }
     var device by remember { mutableStateOf<String?>(null) }
-    if (setup) AlertDialog(onDismissRequest = { setup = false }, title = { Text("CANライブ検証") },
+    if (setup) AlertDialog(onDismissRequest = { setup = false }, title = { Text("CAN Lab · 隔離ベンチ限定") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
-                Text("VP11の送信・ACK抑止は未確認です。車両のCAN通信に影響する可能性があります。ATCSM1の応答やATMA受信だけでは証明できません。停車中に短時間から検証してください。終了後に自動再開しません。")
+                Text("VP11の送信・ACK抑止は未確認です。車両のCAN通信に影響する可能性があります。ATCSM1の応答やATMA受信だけでは証明できません。実車で使用しないでください。終了後に自動再開しません。")
                 Row { CanLiveSafety.validationSeconds.forEach { duration ->
                     TextButton(onClick = { seconds = duration }) { Text(if (seconds == duration) "[$duration 秒]" else "$duration 秒") }
                 } }
@@ -69,7 +69,7 @@ fun HudScreen(data: DashboardState, onExit: () -> Unit = {},
     if (unlimitedWarning) AlertDialog(
         onDismissRequest = { unlimitedWarning = false },
         title = { Text("無制限CAN監視（実験用）") },
-        text = { Text("VP11のCAN送信・ACK抑止は未検証です。車両のCAN通信に影響する可能性があります。検証済みの連続監視ではありません。受信がなくても時間制限では停止しません。停車中に使用し、手動で停止してください。今回の開始についてリスクを了承しますか？") },
+        text = { Text("VP11のCAN送信・ACK抑止は未検証です。車両のCAN通信に影響する可能性があります。検証済みの連続監視ではありません。受信途絶時は停止します。隔離ベンチでのみ使用し、手動で停止してください。今回の開始についてリスクを了承しますか？") },
         confirmButton = { TextButton(onClick = {
             unlimitedWarning = false
             device?.let { onStart(it, null, true) }
@@ -77,7 +77,7 @@ fun HudScreen(data: DashboardState, onExit: () -> Unit = {},
         dismissButton = { TextButton(onClick = { unlimitedWarning = false }) { Text("キャンセル") } })
     HudInstruments(data.toHudState(now), onExit, controls = {
         TextButton(enabled = !data.busy && !data.canLiveRequested && !data.can.running,
-            onClick = { seconds = 5; onRefresh(); setup = true }) { Text("CAN開始", color = HudColors.White) }
+            onClick = { seconds = 5; onRefresh(); setup = true }) { Text("CAN Lab", color = HudColors.White) }
         TextButton(onClick = onStop) { Text("停止", color = HudColors.White) }
         TextButton(enabled = !data.busy && !data.canLiveRequested && !data.can.running,
             onClick = onDemo) { Text("DEMO", color = HudColors.Muted) }
@@ -118,9 +118,9 @@ private fun HudInstruments(state: HudState, onExit: () -> Unit = {},
                 verticalArrangement = Arrangement.Center) {
                 Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                     Box(Modifier.fillMaxWidth().height(dialSize)) { PodSilhouettes(dialSize) }
-                    TachometerGauge(state.values?.rpm, state.values?.speedKmh, Modifier.size(dialSize))
+                    TachometerGauge(state.rpm, state.speed, Modifier.size(dialSize))
                 }
-                AcceleratorHud(state.values?.acceleratorPercent,
+                AcceleratorHud(state.pedal,
                     Modifier.padding(top = 12.dp, bottom = 20.dp).width(acceleratorWidth))
             }
         }

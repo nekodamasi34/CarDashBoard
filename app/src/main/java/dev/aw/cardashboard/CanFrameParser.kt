@@ -6,9 +6,11 @@ data class CanFrame(val id: Int, val data: List<Int>, val receivedNs: Long) {
 
 /** ELM 11-bit headers, with or without spaces and optional single-nibble DLC. */
 object CanFrameParser {
+    private val spaces = Regex("\\s+")
+    private val digits = Regex("[0-9A-F]+")
     fun parse(line: String, now: Long): CanFrame? {
-        val s = line.trim().replace(Regex("\\s+"), "").uppercase()
-        if (!s.matches(Regex("[0-9A-F]+")) || s.length < 3) return null
+        val s = line.trim().replace(spaces, "").uppercase()
+        if (!s.matches(digits) || s.length < 3) return null
         val id = s.take(3).toIntOrNull(16) ?: return null
         if (id > 0x7ff) return null
         var payload = s.drop(3)

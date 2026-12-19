@@ -7,7 +7,6 @@ enum class PollingMode(val label: String, val speedNs: Long, val coolantNs: Long
     RPM_ONLY("RPM専用", Long.MAX_VALUE, Long.MAX_VALUE)
 }
 enum class AdaptiveTiming { ATAT1, ATAT2 }
-enum class Pid(val command: String) { RPM("010C"), SPEED("010D"), COOLANT("0105") }
 class PollingScheduler {
     private var mode: PollingMode? = null
     private var speedAt = 0L

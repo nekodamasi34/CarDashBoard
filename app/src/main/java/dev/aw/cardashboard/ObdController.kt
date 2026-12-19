@@ -1,10 +1,11 @@
 package dev.aw.cardashboard
 
+import androidx.core.content.edit
+
 import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
-import android.bluetooth.BluetoothSocket
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
@@ -26,6 +27,8 @@ import kotlin.math.sin
 
 data class PairedDevice(val name: String, val address: String)
 data class DashboardState(
+    val vehicle: VehicleData = VehicleData(),
+    val link: LinkStats = LinkStats(),
     val diagnostic: AdapterDiagnosticView = AdapterDiagnosticView(),
     val communication: CommunicationMode = CommunicationMode.OBD,
     val can: CanView = CanView(),
@@ -59,37 +62,53 @@ data class DashboardState(
 
 class ObdController(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val _state = MutableStateFlow(DashboardState())
+    val prefs = context.getSharedPreferences("dashboard", Context.MODE_PRIVATE)
+    private val repository = VehicleDataRepository()
+    private val _state = MutableStateFlow(DashboardState(
+        mode = PollingMode.entries.firstOrNull { it.name == prefs.getString("mode", null) } ?: PollingMode.RPM_PRIORITY,
+        timing = AdaptiveTiming.entries.firstOrNull { it.name == prefs.getString("timing", null) } ?: AdaptiveTiming.ATAT1))
+    var drive = runCatching { DriveConfig.parse(prefs.getString("drive", "").orEmpty()) }.getOrDefault(DriveConfig())
+        private set
+    fun saveDrive(value: DriveConfig) = synchronized(lock) {
+        drive = value
+        repository.configure(value)
+        prefs.edit { putString("drive", value.encode()) }
+    }
     val state: StateFlow<DashboardState> = _state
     private val lock = Any()
     private val benchmarks = BenchmarkManager()
     private val canBenchmarks = CanBenchmarkManager()
     private val hudReception = HudReception()
     @Volatile private var liveSession: CanLiveSession? = null
+    private val watchdog = CanWatchdog()
+    var target = CanFilter.entries.firstOrNull { it.name == prefs.getString("filter", null) } ?: CanFilter.ENGINE
+        set(value) { field = value; prefs.edit { putString("filter", value.name) } }
+    fun startOfficial(address: String) {
+        if (CanLiveSafety.registered(address, target) && !monitoring && !state.value.busy && liveSession == null)
+            connect(address, CanLiveSession(null, officialAddress = address, filter = target))
+        else log("CAN Live 保留・独立解析器による検証記録なし、または通信中")
+    }
     fun startCanLive(address: String, seconds: Int?, experimentalUnlimitedConsent: Boolean = false) {
         if (liveSession != null || state.value.busy || monitoring || state.value.diagnostic.running || diagnosticRequested) return
-        val request = CanLiveSession(seconds, experimentalUnlimitedConsent)
+        val request = CanLiveSession(seconds, experimentalUnlimitedConsent, filter = target)
         connect(address, request)
     }
     fun stopCanLive() {
         liveSession?.stop()
         disconnect()
     }
-    @Volatile private var experimentConsent = false
+    private var activeAddress: String? = null
     @Volatile private var stoppingMonitor = false
     fun startCanExperiment() {
         if (!state.value.bluetoothConnected || !state.value.diagnostic.ecuVerified || state.value.busy || state.value.diagnostic.running || monitoring || state.value.communication != CommunicationMode.OBD) return
-        experimentConsent = true
-        selectCommunication(CommunicationMode.CAN)
+        activeAddress?.let { startCanLive(it,5) }
     }
-    fun stopCanExperiment() { experimentConsent = false; selectCommunication(CommunicationMode.OBD) }
     @Volatile private var monitoring = false
     @Volatile private var manualStop = false
     @Volatile private var monitorFailure: String? = null
     @Volatile private var diagnosticRequested = false
     @Volatile private var diagnosticStop = false
     @Volatile private var partialReply = ""
-    private val monitorSession = CanMonitorSession()
     private var retiringOperation: Job? = null
     fun startDiagnostics() {
         if (!state.value.bluetoothConnected || liveSession != null || monitoring || state.value.diagnostic.running) return
@@ -100,24 +119,27 @@ class ObdController(private val context: Context) {
     }
     fun stopDiagnostics() { diagnosticStop = true }
     private val lastPid = mutableMapOf<Pid, Long>()
-    fun selectCommunication(mode: CommunicationMode) {
-        if (liveSession != null || diagnosticRequested || state.value.diagnostic.running) return
-        _state.update { it.copy(communication = mode) }
-    }
     private class ModeSwitch : IOException("通信方式切替: Socket再初期化")
     init {
+        repository.configure(drive)
         scope.launch(Dispatchers.Default) {
             while (isActive) {
-                delay(250)
+                delay(if (monitoring) 50 else 125)
                 synchronized(lock) {
                     val now = SystemClock.elapsedRealtimeNanos()
+                    if (connection.phase !in listOf(LinkPhase.IDLE, LinkPhase.FAILED))
+                        stats = stats.copy(elapsedSec = (now - startedAt) / 1_000_000_000)
+                    if (stats != state.value.link) _state.update { it.copy(link = stats) }
+                    val current = state.value
+                    val vehicle = repository.snapshot(now, current.demo || current.bluetoothConnected && !manualStop,
+                        current.communicationError != null)
                     val can = canBenchmarks.snapshot(now)
                     if (monitoring) {
-                        val alive = !manualStop && can.latest?.receivedNs?.let { now - it in 0 until HUD_STALE_NS } == true
-                        _state.update { it.copy(can = can, hudDisplayStale = hudReception.tick(now), connected = alive, busy = false,
+                        val alive = current.communicationError == null && !manualStop && can.latest?.receivedNs?.let { now - it in 0 until HUD_STALE_NS } == true
+                        _state.update { it.copy(vehicle = vehicle, can = can, hudDisplayStale = hudReception.tick(now), connected = alive, busy = false,
                             rpm = if (alive) can.values?.rpm else null,
                             speedKmh = if (alive) can.values?.speedKmh?.toInt() else null,
-                            coolantC = null, rpmHz = if (alive) can.live.hz.toFloat() else null,
+                            coolantC = vehicle[Signal.COOLANT]?.toInt(), rpmHz = vehicle.readings[Signal.RPM]?.hz?.toFloat(),
                             rpmResponseMs = null, rpmAverageMs = null,
                             status = if (alive) "CAN監視中（参考値）" else "CAN受信待ち／データ無効") }
                     } else {
@@ -127,7 +149,7 @@ class ObdController(private val context: Context) {
                         speedKmh = if (CommunicationHealth.fresh(now, lastPid[Pid.SPEED], 5_000_000_000L)) it.speedKmh else null,
                         coolantC = if (CommunicationHealth.fresh(now, lastPid[Pid.COOLANT], 6_000_000_000L)) it.coolantC else null,
                         connected = it.connected && CommunicationHealth.fresh(now, lastPid.values.maxOrNull())) }
-                    _state.update { it.copy(benchmark = view, can = can,
+                    _state.update { it.copy(vehicle = vehicle, benchmark = view, can = can,
                         rpmHz = if (it.connected) view.live.rpmHz.toFloat() else null,
                         rpmResponseMs = view.live.latestMs?.toFloat(),
                         rpmAverageMs = view.live.meanMs?.toFloat()) }
@@ -138,10 +160,12 @@ class ObdController(private val context: Context) {
     }
     fun selectMode(mode: PollingMode) = synchronized(lock) {
         if (!benchmarks.isRunning()) {
+            prefs.edit { putString("mode", mode.name) }
             _state.update { it.copy(mode = mode, appliedMode = null) }
         }
     }
     fun selectTiming(timing: AdaptiveTiming) = synchronized(lock) {
+        if (!benchmarks.isRunning()) prefs.edit { putString("timing",timing.name) }
         if (!benchmarks.isRunning()) _state.update { it.copy(timing = timing, timingRevision = it.timingRevision + 1, appliedTiming = null, settingError = null) }
     }
     fun startBenchmark() = synchronized(lock) {
@@ -156,16 +180,34 @@ class ObdController(private val context: Context) {
     private val sppUuid = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
     private val timeFormat = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.JAPAN)
 
-    private var socket: BluetoothSocket? = null
+    private val transport = BluetoothTransport()
+    private val connection = ConnectionManager()
+    private var startedAt = 0L
+    private var stats = LinkStats()
+    private fun phase(id: Int, next: LinkPhase) = synchronized(lock) {
+        if (id == session) {
+            connection.transition(id, next)
+            stats = stats.copy(phase = next)
+            _state.update { it.copy(link = stats) }
+        }
+    }
+    private fun fault(id: Int, reason: String) = synchronized(lock) {
+        if (id == session) {
+            stats = stats.copy(lastFault = reason.take(240),
+                timeouts = stats.timeouts + if ("タイムアウト" in reason || "TIMEOUT" in reason) 1 else 0,
+                stalls = stats.stalls + if ("STALLED" in reason) 1 else 0,
+                parseErrors = stats.parseErrors + if ("PARSE" in reason) 1 else 0)
+            sessionLog(id, reason.take(240))
+        }
+    }
     private var operation: Job? = null
-    @Volatile private var session = 0
+    private val session get() = connection.generation
     private val adapter: BluetoothAdapter?
         get() = context.getSystemService(BluetoothManager::class.java)?.adapter
-    private fun hasConnectPermission() = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
-        context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+    private fun hasConnectPermission() = context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
 
     private fun log(message: String) {
-        val line = "${LocalTime.now().format(timeFormat)}  $message"
+        val line = "${LocalTime.now().format(timeFormat)}  ${message.take(512)}"
         _state.update { it.copy(logs = (it.logs + line).takeLast(35)) }
     }
 
@@ -192,31 +234,31 @@ class ObdController(private val context: Context) {
     }
 
     private fun stopCurrent() = synchronized(lock) {
-        experimentConsent = false
+
         hudReception.reset()
         liveSession?.stop()
         liveSession = null
         diagnosticRequested = false
         diagnosticStop = true
-        monitorSession.disconnected()
         _state.update { it.copy(diagnostic = it.diagnostic.copy(running = false, ecuVerified = false)) }
         benchmarks.disconnected(SystemClock.elapsedRealtimeNanos())
         canBenchmarks.disconnected(SystemClock.elapsedRealtimeNanos())
         lastPid.clear()
         monitoring = false
-        session++
+        repository.reset(Source.OBD2)
+        connection.invalidate()
+        stats = stats.copy(phase = LinkPhase.IDLE)
         retiringOperation = operation
         operation?.cancel()
         operation = null
-        try { socket?.close() } catch (_: Exception) { }
-        socket = null
+        transport.abort()
     }
 
     fun disconnect() {
         if (monitoring) {
             manualStop = true
             _state.update { it.copy(connected = false, bluetoothConnected = false,
-                can = it.can.copy(latest = null, values = null),
+                vehicle = VehicleData(), can = it.can.copy(latest = null, values = null),
                 rpm = null, speedKmh = null, status = "監視停止中…") }
             return
         }
@@ -230,19 +272,25 @@ class ObdController(private val context: Context) {
         stopCurrent()
         val id = session
         _state.update { fresh(it).copy(status = "デモモード（実車ではない）", demo = true, rpm = 1200f, speedKmh = 0, coolantC = 80) }
+        synchronized(lock) { repository.reset(Source.DEMO,
+            listOf(Signal.RPM,Signal.SPEED,Signal.PEDAL,Signal.COOLANT).associateWith { "SIM" }) }
         log("デモモード開始")
         operation = scope.launch {
             val start = SystemClock.elapsedRealtime()
             while (isActive && id == session) {
                 val seconds = (SystemClock.elapsedRealtime() - start) / 1000.0
-                val rpm = 2700 + 1900 * sin(seconds * 0.85) + 370 * sin(seconds * 2.2)
-                publish(id) { it.copy(rpm = rpm.toFloat().coerceIn(700f, 7500f),
-                    speedKmh = (50 + 32 * sin(seconds * 0.24)).toInt().coerceAtLeast(0),
-                    coolantC = 83 + ((seconds / 7) % 11).toInt(),
-                    demoHud = Rx8CanValues((4800 + 4400 * sin(seconds * .55)).toFloat(),
-                        (50 + 32 * sin(seconds * .24)).coerceAtLeast(0.0),
-                        (50 + 50 * sin(seconds * .85)).toFloat()),
-                    demoUpdatedNs = SystemClock.elapsedRealtimeNanos()) }
+                val values = Rx8CanValues((4800 + 4400 * sin(seconds * .55)).toFloat(),
+                    (50 + 32 * sin(seconds * .24)).coerceAtLeast(0.0), (50 + 50 * sin(seconds * .85)).toFloat())
+                val now = SystemClock.elapsedRealtimeNanos()
+                val coolant = 83 + ((seconds / 7) % 11).toInt()
+                synchronized(lock) { if (id == session) {
+                    repository.put(Signal.RPM, values.rpm.toDouble(), now)
+                    repository.put(Signal.SPEED, values.speedKmh, now)
+                    repository.put(Signal.PEDAL, values.acceleratorPercent.toDouble(), now)
+                    repository.put(Signal.COOLANT, coolant.toDouble(), now)
+                    publish(id) { it.copy(rpm = values.rpm, speedKmh = values.speedKmh.toInt(),
+                        coolantC = coolant, demoHud = values, demoUpdatedNs = now) }
+                } }
                 delay(50)
             }
         }
@@ -250,7 +298,11 @@ class ObdController(private val context: Context) {
 
     /** Only read-only Mode 01 requests and ELM adapter configuration commands. */
     fun connect(address: String, liveRequest: CanLiveSession? = null) {
+        if (monitoring) return
         stopCurrent()
+        startedAt = SystemClock.elapsedRealtimeNanos()
+        stats = LinkStats()
+        activeAddress = address
         liveSession = liveRequest
         _state.update { it.copy(communication = if (liveRequest != null) CommunicationMode.CAN else CommunicationMode.OBD) }
         manualStop = false
@@ -265,6 +317,7 @@ class ObdController(private val context: Context) {
         _state.update { fresh(it, "Bluetooth接続中…", true).copy(canLiveRequested = liveRequest != null,
             canUnlimitedExperimental = liveRequest?.let { r -> r.limitSeconds == null && r.experimentalUnlimitedConsent } == true) }
         _state.update { it.copy(diagnostic = AdapterDiagnosticView(adapterName = it.devices.firstOrNull { d -> d.address == address }?.name ?: "選択したアダプター")) }
+        prefs.edit { putString("adapter", address) }
         log("接続開始")
         val previousOperation = retiringOperation
         retiringOperation = null
@@ -275,9 +328,14 @@ class ObdController(private val context: Context) {
                 ensureActive()
                 if (id != session) break
                 try {
-                    runConnection(address, id)
+                    connection.exclusive(id) {
+                        phase(id, LinkPhase.CONNECTING)
+                        runConnection(address, id)
+                        phase(id, if (state.value.communicationError == null) LinkPhase.IDLE else LinkPhase.FAILED)
+                    }
                     break
                 } catch (e: ModeSwitch) {
+                    phase(id, LinkPhase.IDLE)
                     synchronized(lock) { if (id == session) {
                         benchmarks.disconnected(SystemClock.elapsedRealtimeNanos())
                         lastPid.clear()
@@ -290,6 +348,10 @@ class ObdController(private val context: Context) {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    ensureActive()
+                    if (id != session) break
+                    phase(id, LinkPhase.FAILED)
+                    fault(id, e.message ?: "Bluetooth failure")
                     if (manualStop) {
                         publish(id) { fresh(it, "手動切断（再接続しません）") }
                         break
@@ -297,8 +359,12 @@ class ObdController(private val context: Context) {
                     // Unsupported monitor setup is an explicit stop, never an endless retry.
                     if (!CommunicationHealth.retry(manualStop, state.value.communication, attempt)) attempt = 3
                     val reason = e.message ?: e.javaClass.simpleName
-                    experimentConsent = false
-                    liveSession?.stop(); liveSession = null
+                    synchronized(lock) {
+                        if (id != session) throw CancellationException()
+
+                        liveSession?.stop(); liveSession = null
+                        if (attempt < 3) stats = stats.copy(retries = stats.retries + 1)
+                    }
                     publish(id) { it.copy(communication = CommunicationMode.OBD) }
                     sessionLog(id, "通信失敗 ($attempt/3): ${e.javaClass.simpleName}: $reason")
                     synchronized(lock) { if (id == session) benchmarks.disconnected(SystemClock.elapsedRealtimeNanos()) }
@@ -309,7 +375,7 @@ class ObdController(private val context: Context) {
                     attempt++
                 }
             }
-            diagnosticRequested = false
+            synchronized(lock) { if (id == session) diagnosticRequested = false }
             publish(id) { it.copy(diagnostic = it.diagnostic.copy(running = false)) }
         }
     }
@@ -324,7 +390,7 @@ class ObdController(private val context: Context) {
                 local.close()
                 throw CancellationException()
             }
-            socket = local
+            transport.attach(local)
         }
         var reader: Job? = null
 
@@ -346,51 +412,38 @@ class ObdController(private val context: Context) {
                 throw e
             } finally { guard.cancelAndJoin() }
             ensureActive()
+            phase(id, LinkPhase.INITIALIZING)
             sessionLog(id, "Bluetooth接続成功 ${(SystemClock.elapsedRealtimeNanos() - connectStart) / 1_000_000}ms（ECU未確認）")
+            synchronized(lock) { if (id == session) repository.reset(if (liveSession != null) Source.CAN else Source.OBD2) }
             publish(id) { it.copy(bluetoothConnected = true, communicationError = null, status = "ELM327初期化中…") }
             synchronized(lock) { if (id == session) lastPid.clear() }
-            reader = launch(Dispatchers.IO) { readPrompts(local.inputStream, replies, id) }
-            val output = local.outputStream
+            val filterIds = liveSession?.filter?.ids ?: CanFilter.ENGINE.ids
+            reader = launch(Dispatchers.IO) { readPrompts(local.inputStream, replies, id, filterIds) }
+            var receivedNs = 0L
+            var decodedPid: Double? = null
             suspend fun command(text: String, timeoutMs: Long): String {
                 ensureActive()
                 check(!monitoring) { "CAN受信中のコマンド/PID送信は禁止" }
                 partialReply = ""
-                if (replies.tryReceive().isSuccess) throw IOException("予期しない終端 >（同期ずれ）")
                 val started = SystemClock.elapsedRealtimeNanos()
                 val pid = Pid.entries.firstOrNull { it.command == text }
                 fun record(end: Long, success: Boolean, timeout: Boolean = false) = synchronized(lock) {
                     if (id == session && pid != null) benchmarks.record(RequestSample(pid, started, end, success, timeout))
                 }
-                val expired = AtomicBoolean(false)
-                val writeGuard = launch {
-                    delay(timeoutMs)
-                    expired.set(true)
-                    local.close()
-                }
-                try {
-                    val raw = withTimeout(timeoutMs) {
-                        output.write((text + "\r").toByteArray(Charsets.US_ASCII))
-                        output.flush()
-                        replies.receive()
-                    }
-                    val valid = when (pid) {
-                        Pid.RPM -> ObdParser.rpm(raw.text) != null
-                        Pid.SPEED -> ObdParser.speedKmh(raw.text) != null
-                        Pid.COOLANT -> ObdParser.coolantC(raw.text) != null
-                        null -> false
-                    }
-                    record(raw.completedNs, valid)
-                    return raw.text
-                } catch (e: TimeoutCancellationException) {
-                    record(SystemClock.elapsedRealtimeNanos(), false, true)
-                    // No next command on this socket. A late reply belongs to this
-                    // abandoned session; the outer retry opens a fresh socket.
-                    throw IOException("$text 応答タイムアウト（終端 > 未受信）", e)
+                val raw = try {
+                    transport.exchange(local,text,timeoutMs,replies)
                 } catch (e: IOException) {
-                    record(SystemClock.elapsedRealtimeNanos(), false, expired.get())
-                    if (expired.get()) throw IOException("$text 通信タイムアウト（終端 > 未受信）", e)
+                    record(SystemClock.elapsedRealtimeNanos(),false,
+                        e.message.orEmpty().let { "TIMEOUT" in it || "タイムアウト" in it })
                     throw e
-                } finally { writeGuard.cancel() }
+                }
+                ensureActive()
+                receivedNs = raw.completedNs
+                decodedPid = pid?.decode(raw.text)
+                record(receivedNs,decodedPid != null)
+                if (listOf("ERROR", "BUFFER FULL", "STOPPED", "UNABLE", "BUS BUSY").any { raw.text.contains(it,true) })
+                    throw IOException("$text: ${brief(raw.text)}")
+                return raw.text
             }
             suspend fun validated(text: String, timeoutMs: Long = 3000,
                 valid: (String) -> Boolean): String {
@@ -406,19 +459,28 @@ class ObdController(private val context: Context) {
                 }
                 error("unreachable")
             }
-            for (init in ObdInitialization.commands) {
+            ensureActive()
+            val request = synchronized(lock) { if (id != session) throw CancellationException(); liveSession }
+            val passive = request != null
+            val selection = request?.filter ?: CanFilter.ENGINE
+            for (init in if (passive) listOf("ATZ", "ATE0", "ATSP6") else ObdInitialization.commands) {
                 val raw = validated(init, if (init == "ATZ") 6000 else 3000) {
                     if (init == "ATZ") it.contains("ELM327", ignoreCase = true)
                     else ObdParser.adapterOk(it, init)
                 }
                 sessionLog(id, "$init → ${brief(raw)}")
             }
-            publish(id) { it.copy(status = "ECU通信確認中…") }
-            val supported = validated("0100", 12000) { ObdParser.payload(it, "00", 4) != null }
-            sessionLog(id, "ECU通信成功: 0100 → ${brief(supported)}")
-            publish(id) { it.copy(diagnostic = it.diagnostic.copy(ecuVerified = true)) }
-            publish(id) { it.copy(connected = true, busy = false, status = "データ取得中") }
-            synchronized(lock) { if (id == session) benchmarks.connected(SystemClock.elapsedRealtimeNanos()) }
+            val registry = PidRegistry()
+            if (!passive) {
+                publish(id) { it.copy(status = "ECU通信確認中…") }
+                val supported = validated("0100", 12000) { ObdParser.payload(it, "00", 4) != null }
+                registry.discover(supported) { command(it, 3000) }
+                synchronized(lock) { if (id == session) repository.obd(registry.supported) }
+                sessionLog(id, "ECU通信成功: 0100 → ${brief(supported)}")
+                publish(id) { it.copy(diagnostic = it.diagnostic.copy(ecuVerified = true)) }
+                publish(id) { it.copy(connected = true, busy = false, status = "データ取得中") }
+                synchronized(lock) { if (id == session) benchmarks.connected(SystemClock.elapsedRealtimeNanos()) }
+            }
             suspend fun diagnose(text: String): CommandDiagnostic {
                 val result = try {
                     AdapterDiagnostics.classify(text, command(text, 3000) + ">")
@@ -433,7 +495,7 @@ class ObdController(private val context: Context) {
                 sessionLog(id, "$text → ${result.support.label} (${result.kind})")
                 return result
             }
-            if (diagnosticRequested) {
+            if (diagnosticRequested && !passive) {
                 diagnosticRequested = false
                 try {
                     for (text in AdapterDiagnostics.commands) {
@@ -449,70 +511,59 @@ class ObdController(private val context: Context) {
                 }
                 throw ModeSwitch()
             }
-            if (state.value.communication == CommunicationMode.CAN) {
-              var attemptedMonitor = false
+            if (request != null) {
               try {
-                monitorSession.reconnect()
-                monitorSession.restored()
-                monitorSession.setup()
-                diagnose("ATI")
-                val dp = command("ATDP", 3000)
-                val dpn = command("ATDPN", 3000)
-                publish(id) { it.copy(diagnostic = it.diagnostic.record(AdapterDiagnostics.classify("ATDP", dp + ">"))
-                    .record(AdapterDiagnostics.classify("ATDPN", dpn + ">"))) }
-                sessionLog(id, "ATDP → ${brief(dp)} / ATDPN → ${brief(dpn)}")
-                check(CommunicationHealth.protocol6(dp, dpn)) { "11bit/500kbpsを確認できず中止（ATSP6未適用）: ${brief(dp)} / ${brief(dpn)}" }
-                CanMonitorSetup.apply(state.value.diagnostic.ecuVerified,
-                    exchange = { command(it, 3000) }, record = { result ->
-                        publish(id) { it.copy(diagnostic = it.diagnostic.record(result)) }
-                        sessionLog(id, "${result.command} → ${result.kind} RAW=${brief(result.raw)}")
-                    }, partialResponse = { partialReply })
-                check(CommunicationHealth.protocol6(command("ATDP", 3000), command("ATDPN", 3000))) { "ATSP6後のプロトコル不一致" }
-                val silent = diagnose("ATCSM1")
-                check(silent.kind in listOf(ResponseKind.OK, ResponseKind.UNSUPPORTED)) { "ATCSM1通信異常: ${silent.kind}" }
-                val filter = diagnose("ATCRA201")
-                // Explicit experimental consent is separate from independently verified silent behavior.
-                check(monitorSession.authorize(true, silent.support, filter.support, trustedEvidence = false, experimentalConsent = experimentConsent || liveSession?.requested == true)) {
-                    "CAN監視保留: ATCSM1=${silent.support.label}, ATCRA201=${filter.support.label}。サイレント動作の信頼できる根拠が未登録（CAN全体の非対応を意味しません）"
-                }
-                check(id == session && state.value.communication == CommunicationMode.CAN && state.value.bluetoothConnected && state.value.diagnostic.ecuVerified && !diagnosticRequested && !state.value.diagnostic.running) { "接続／ECU確認が無効・開始取消" }
-                check(!replies.tryReceive().isSuccess) { "応答同期ずれ" }
-                experimentConsent = false
-                canBenchmarks.experimentInfo = ExperimentInfo(state.value.diagnostic.value("ATI"), "$dp / $dpn", silent.raw, filter.raw, "送信準備")
+                val manager = CanManager(request)
+                val info = manager.prepare(address, ::diagnose, { command(it,3000) }, { result ->
+                    publish(id) { it.copy(diagnostic = it.diagnostic.record(result)) }
+                    sessionLog(id, "${result.command} → ${result.kind} RAW=${brief(result.raw)}")
+                }, { partialReply })
+                check(id == session && state.value.communication == CommunicationMode.CAN && state.value.bluetoothConnected && !diagnosticRequested && !state.value.diagnostic.running) { "接続／ECU確認が無効・開始取消" }
+                ensureActive()
+                val pending = replies.tryReceive()
+                check(!pending.isClosed && !pending.isSuccess) { "応答同期ずれ／切断" }
+
+                canBenchmarks.experimentInfo = info
                 monitorFailure = null
                 stoppingMonitor = false
                 canBenchmarks.connected(SystemClock.elapsedRealtimeNanos())
                 hudReception.reset()
-                monitoring = true
+                synchronized(lock) {
+                    if (id != session) throw CancellationException()
+                    phase(id, LinkPhase.MONITOR)
+                    repository.can(selection)
+                    watchdog.start(SystemClock.elapsedRealtimeNanos())
+                    monitoring = true
+                }
                 publish(id) { it.copy(connected = false, rpm = null, speedKmh = null, coolantC = null,
                     appliedMode = null, appliedTiming = null, status = "CAN受信待ち") }
-                suspend fun monitorWrite(bytes: ByteArray) {
-                    val guard = launch { delay(3000); local.close() }
-                    try { output.write(bytes); output.flush() } finally { guard.cancel() }
-                }
+                suspend fun monitorWrite(bytes: ByteArray) = transport.write(local,bytes,3000)
                 val started = SystemClock.elapsedRealtimeNanos()
-                val live = liveSession
-                live?.started(started)
-                attemptedMonitor = true
+                val live = request
                 try {
-                    if (live == null) canBenchmarks.start(started, CanExperiment.DURATION_NS)
+                    live.started(started)
+                    live.limitSeconds?.let { canBenchmarks.start(started, it * 1_000_000_000L) }
                     canBenchmarks.experimentInfo = canBenchmarks.experimentInfo.copy(atma = "送信済み（未対応応答なし）")
                     monitorWrite("ATMA\r".toByteArray(Charsets.US_ASCII))
                     while (isActive && id == session && !manualStop && state.value.communication == CommunicationMode.CAN) {
-                        if (monitorFailure != null) break
-                        if (live != null) {
-                            if (!live.receiving(SystemClock.elapsedRealtimeNanos())) break
-                        } else if (CanExperiment(started).expired(SystemClock.elapsedRealtimeNanos())) break
+                        watchdog.error(SystemClock.elapsedRealtimeNanos())?.let { if (monitorFailure == null) monitorFailure = it }
+                        if (monitorFailure != null) {
+                            fault(id, monitorFailure.orEmpty())
+                            publish(id) { it.copy(communicationError = monitorFailure) }
+                            break
+                        }
+                        if (!live.receiving(SystemClock.elapsedRealtimeNanos())) break
                         // Live lifetime is independent of the five-second benchmark deadline.
                         delay(20)
                     }
                     // Exactly one CR; no printable character followed by CR that could become a command.
+                    phase(id, LinkPhase.STOPPING)
                     stoppingMonitor = true
-                    monitorSession.stop()
+                    manager.stopping()
                     try { MonitorStopProtocol.finish(replies.tryReceive().isSuccess,
                         write = { monitorWrite(it) }, prompt = { replies.receive(); Unit }) }
-                    catch (e: TimeoutCancellationException) { throw IOException("監視停止の > 未復帰。Socket破棄・再初期化", e) }
-                    val reason = monitorFailure ?: if (manualStop) "手動切断" else if (live != null && live.expired(SystemClock.elapsedRealtimeNanos())) "検証時間上限で停止" else if (live == null && CanExperiment(started).expired(SystemClock.elapsedRealtimeNanos())) "5秒自動停止" else "手動停止"
+                    catch (e: TimeoutCancellationException) { throw IOException("TIMEOUT STOP: 監視停止の > 未復帰。Socket破棄・再初期化", e) }
+                    val reason = monitorFailure ?: if (manualStop) "手動切断" else if (live.expired(SystemClock.elapsedRealtimeNanos())) "検証時間上限で停止" else "手動停止"
                     canBenchmarks.stop(SystemClock.elapsedRealtimeNanos(), reason)
                     sessionLog(id, "監視終了: $reason / > 復帰確認。Socketを再初期化")
                 } catch (e: Exception) {
@@ -527,46 +578,21 @@ class ObdController(private val context: Context) {
                     } }
                     publish(id) { fresh(it, if (manualStop) "手動切断（再接続しません）" else "監視終了／再初期化") }
                 }
-                if (live != null) {
-                    live.stop()
-                    publish(id) { fresh(it, reasonForLive(monitorFailure)).copy(
-                        communication = CommunicationMode.CAN, communicationError = monitorFailure) }
-                    liveSession = null
-                    return@coroutineScope
-                }
-                publish(id) { it.copy(communication = CommunicationMode.OBD) }
-                if (manualStop) return@coroutineScope
-                throw ModeSwitch()
-              } catch (e: ModeSwitch) { throw e
+                publish(id) { fresh(it, reasonForLive(monitorFailure)).copy(
+                    communication = CommunicationMode.CAN, communicationError = monitorFailure) }
               } catch (e: CancellationException) { throw e
               } catch (e: Exception) {
-                  experimentConsent = false
-                  if (liveSession != null) {
-                      liveSession?.stop()
-                      liveSession = null
-                      publish(id) { fresh(it, "CAN停止: ${e.message}").copy(
-                          communication = CommunicationMode.CAN, communicationError = e.message ?: "CAN通信異常") }
-                      return@coroutineScope
-                  }
-                  if (!attemptedMonitor) {
-                      val now = SystemClock.elapsedRealtimeNanos()
-                      val d = state.value.diagnostic
-                      canBenchmarks.connected(now)
-                      canBenchmarks.experimentInfo = ExperimentInfo(d.value("ATI"), "${d.value("ATDP")} / ${d.value("ATDPN")}",
-                          d.results.firstOrNull { it.command == "ATCSM1" }?.raw.orEmpty(),
-                          d.results.firstOrNull { it.command == "ATCRA201" }?.raw.orEmpty(), "未送信（開始条件不成立）")
-                      canBenchmarks.start(now, CanExperiment.DURATION_NS)
-                      canBenchmarks.stop(now, e.message ?: "開始中止")
-                  }
-                  sessionLog(id, e.message ?: "CAN監視異常")
-                  publish(id) { it.copy(communication = CommunicationMode.OBD,
-                      diagnostic = it.diagnostic.copy(message = e.message ?: "CAN監視異常")) }
-                  if (manualStop) return@coroutineScope
-                  monitorSession.reconnect()
-                  throw ModeSwitch()
+                  fault(id, e.message ?: "CAN ERROR")
+                  publish(id) { fresh(it, "CAN停止: ${e.message}").copy(
+                      communication = CommunicationMode.CAN, communicationError = e.message ?: "CAN通信異常") }
+              } finally {
+                  request.stop()
+                  synchronized(lock) { if (id == session) liveSession = null }
               }
+              return@coroutineScope
             }
-            val scheduler = PollingScheduler()
+            phase(id, LinkPhase.OBD)
+            val scheduler = ObdManager(registry)
             var consecutiveFailures = 0
             var attemptedRevision = -1L
             var lastFailureLog = 0L
@@ -581,6 +607,7 @@ class ObdController(private val context: Context) {
                     publish(id) { it.copy(appliedTiming = if (ok && it.timingRevision == config.timingRevision) desired else null,
                         settingError = if (ok) null else "${desired.name} 失敗: ${brief(raw)}") }
                     sessionLog(id, "${desired.name} → ${brief(raw)}")
+                    check(ok || raw.trim() == "?") { "AT timing: ${brief(raw)}" }
                     synchronized(lock) { if (id == session) benchmarks.connected(SystemClock.elapsedRealtimeNanos()) }
                 }
                 val pid = synchronized(lock) {
@@ -588,23 +615,36 @@ class ObdController(private val context: Context) {
                     val value = _state.value
                     if (value.appliedMode != value.mode) {
                         benchmarks.connected(SystemClock.elapsedRealtimeNanos())
+                        repository.obd(registry.supported)
                         _state.update { it.copy(appliedMode = it.mode, speedKmh = null, coolantC = null) }
                     }
                     scheduler.next(SystemClock.elapsedRealtimeNanos(), value.mode)
                 }
-                val raw = command(pid.command, 3000)
-                val valid = when (pid) {
-                    Pid.RPM -> ObdParser.rpm(raw) != null
-                    Pid.SPEED -> ObdParser.speedKmh(raw) != null
-                    Pid.COOLANT -> ObdParser.coolantC(raw) != null
+                if (pid == null) {
+                    check(registry.supported.isNotEmpty() && config.mode != PollingMode.RPM_ONLY) { "対象PID未対応" }
+                    delay(20)
+                    continue
                 }
-                synchronized(lock) { if (id == session && valid) lastPid[pid] = SystemClock.elapsedRealtimeNanos() }
+                val sent = SystemClock.elapsedRealtimeNanos()
+                val raw = command(pid.command, 3000)
+                val received = receivedNs
+                scheduler.completed(received - sent)
+                val decoded = decodedPid
+                val valid = decoded != null
+                if (!valid) {
+                    if (raw.contains("NO DATA", true)) registry.supported.remove(pid)
+                    fault(id, if (raw.contains("NO DATA", true)) "NO DATA ${pid.command}" else "PARSE ${pid.command}")
+                }
+                synchronized(lock) { if (id == session) {
+                    repository.put(pid.signal, decoded, received)
+                    if (valid) lastPid[pid] = received else lastPid.remove(pid)
+                } }
                 consecutiveFailures = if (valid) 0 else consecutiveFailures + 1
                 if (consecutiveFailures >= 5) throw IOException("PID連続取得失敗（5回）")
                 publish(id) {
-                    it.copy(connected = valid, rpm = if (pid == Pid.RPM) ObdParser.rpm(raw) else it.rpm,
-                        speedKmh = if (pid == Pid.SPEED) ObdParser.speedKmh(raw) else it.speedKmh,
-                        coolantC = if (pid == Pid.COOLANT) ObdParser.coolantC(raw) else it.coolantC,
+                    it.copy(connected = valid, rpm = if (pid == Pid.RPM) decoded?.toFloat() else it.rpm,
+                        speedKmh = if (pid == Pid.SPEED) decoded?.toInt() else it.speedKmh,
+                        coolantC = if (pid == Pid.COOLANT) decoded?.toInt() else it.coolantC,
                         status = if (valid) "データ取得中" else "${pid.command}: ${ObdParser.failureReason(raw)}")
                 }
                 if (!valid && SystemClock.elapsedRealtimeNanos() - lastFailureLog >= 1_000_000_000L) {
@@ -619,21 +659,22 @@ class ObdController(private val context: Context) {
             sessionLog(id, "Socket終了・Reader終了 ${(SystemClock.elapsedRealtimeNanos() - closeStart) / 1_000_000}ms")
 
             replies.cancel()
-            synchronized(lock) { if (socket === local) socket = null }
+            synchronized(lock) { transport.detach(local); if (id == session) lastPid.clear() }
         }
     }
 
-    private data class Reply(val text: String, val completedNs: Long)
-    private suspend fun readPrompts(input: InputStream, replies: Channel<Reply>, id: Int) {
+    private suspend fun readPrompts(input: InputStream, replies: Channel<Reply>, id: Int, filterIds: Set<Int>) {
         val bytes = ByteArray(256)
-        val text = StringBuilder()
+        val framer = ElmFramer()
         try {
             while (currentCoroutineContext().isActive) {
                 val count = input.read(bytes)
+                if (monitoring && id == session) watchdog.lastRead = SystemClock.elapsedRealtimeNanos()
                 if (count < 0) throw IOException("Bluetooth接続が切断されました")
                 for (i in 0 until count) {
                     if (!BluetoothRecovery.accepts(session, id)) return
                     val char = (bytes[i].toInt() and 0xFF).toChar()
+                    val text = framer.feed(char, monitoring) ?: continue
                     if (char == '>') {
                         if (monitoring && !stoppingMonitor && !manualStop && state.value.communication == CommunicationMode.CAN) {
                             val promptRaw = text.toString()
@@ -648,11 +689,9 @@ class ObdController(private val context: Context) {
                             if (monitorFailure?.startsWith("ATMA終了") == true) canBenchmarks.error(SystemClock.elapsedRealtimeNanos())
                             publish(id) { it.copy(communicationError = monitorFailure) }
                         }
-                        replies.send(Reply(text.toString(), SystemClock.elapsedRealtimeNanos()))
-                        text.setLength(0)
+                        if (!replies.trySend(Reply(text, SystemClock.elapsedRealtimeNanos())).isSuccess) throw IOException("STALLED QUEUE: prompt overflow")
                     } else if (monitoring && (char == '\r' || char == '\n')) {
                         val line = text.toString().trim()
-                        text.setLength(0)
                         if (line.isNotEmpty()) {
                             val now = SystemClock.elapsedRealtimeNanos()
                             val failure = MonitorLine.error(line, stoppingMonitor)
@@ -667,22 +706,23 @@ class ObdController(private val context: Context) {
                                 val frame = CanFrameParser.parse(line, now)
                                 synchronized(lock) { if (id == session) {
                                     canBenchmarks.rawRow(now, line, frame)
-                                    if (frame != null && Rx8CanDecoder().decode(frame) != null) {
+                                    if (frame != null && frame.id !in filterIds) {
+                                        monitorFailure = "CAN FILTER: unexpected ID ${frame.id.toString(16)}"
+                                        canBenchmarks.error(now)
+                                    } else if (frame != null && CanSignals.decode(frame) { key, value -> repository.put(key,value,now) }) {
+                                        watchdog.lastFrame = now
                                         canBenchmarks.record(frame)
-                                        val values = Rx8CanDecoder().decode(frame)
-                                        publish(id) { it.copy(can = it.can.copy(latest = frame, values = values),
-                                            hudDisplayStale = hudReception.received(now)) }
+                                        if (frame.id == 0x201) hudReception.received(now)
+                                    } else {
+                                        canBenchmarks.invalid(now)
+                                        stats = stats.copy(parseErrors = stats.parseErrors + 1)
                                     }
-                                    else canBenchmarks.invalid(now)
                                 } }
                             }
                         }
-                    } else {
-                        if (text.length >= 8192) throw IOException("ELM327応答が長すぎます")
-                        text.append(char)
-                        if (!monitoring) partialReply = text.toString()
                     }
                 }
+                if (!monitoring && id == session) partialReply = framer.partial()
             }
         } catch (e: Exception) {
             if (monitoring && id == session && e !is CancellationException) {
@@ -690,7 +730,7 @@ class ObdController(private val context: Context) {
                 publish(id) { it.copy(communicationError = monitorFailure, bluetoothConnected = false) }
                 canBenchmarks.error(SystemClock.elapsedRealtimeNanos())
             }
-            replies.close(e)
+            replies.close(IOException("READ: ${e.message}", e))
         } finally { replies.close() }
     }
 
@@ -710,6 +750,6 @@ class ObdController(private val context: Context) {
 
 /** Clears live telemetry and adapter acknowledgements, retaining user choices and completed results. */
 fun DashboardState.resetConnection(view: BenchmarkView = BenchmarkView()) = DashboardState(
-    devices = devices, logs = logs, mode = mode, timing = timing, benchmark = view,
+    link = link, devices = devices, logs = logs, mode = mode, timing = timing, benchmark = view,
     communication = communication, diagnostic = diagnostic.copy(ecuVerified = false),
     can = can.copy(latest = null, values = null, raw = emptyList()))

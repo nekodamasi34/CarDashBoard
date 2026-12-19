@@ -15,8 +15,8 @@ android {
         applicationId = "dev.aw.cardashboard"
         minSdk = 31
         targetSdk = 36
-        versionCode = 12
-        versionName = "0.4.6"
+        versionCode = 13
+        versionName = "0.4.7"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

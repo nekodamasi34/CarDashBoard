@@ -12,7 +12,9 @@ enum class HudStatus(val label: String) {
 data class HudState(
     val source: String, val status: HudStatus, val values: Rx8CanValues? = null,
     val lastUpdatedNs: Long? = null, val ageNs: Long? = null, val measuredHz: Double? = null,
-    val dataFresh: Boolean = false, val staleCandidate: Boolean = false
+    val dataFresh: Boolean = false, val staleCandidate: Boolean = false,
+    val rpm: Float? = values?.rpm, val speed: Double? = values?.speedKmh,
+    val pedal: Float? = values?.acceleratorPercent
 )
 
 /** Monotonic receive time only: animation frames never update telemetry or measured Hz. */
@@ -23,10 +25,28 @@ fun DashboardState.toHudState(nowNs: Long): HudState {
     if (communicationError != null || (communication == CommunicationMode.CAN && can.live.errors > 0))
         return HudState(source, HudStatus.ERROR)
     if (!bluetoothConnected) return HudState(source, HudStatus.OFFLINE)
-    // OBD2 remains available on the original meter; this HUD requires CAN 0x201.
+    if (communication == CommunicationMode.OBD && vehicle.readings.isNotEmpty()) {
+        val keys = listOf(Signal.RPM, Signal.SPEED, Signal.PEDAL)
+        fun value(key: Signal) = vehicle.readings[key]?.let { row ->
+            row.value?.takeIf { row.ns != null && nowNs - row.ns in 0 until key.ttlMs * 1_000_000 }
+        }
+        val status = when {
+            keys.any { value(it) != null } -> HudStatus.LIVE
+            keys.any { vehicle.readings[it]?.ns != null } -> HudStatus.STALE
+            else -> HudStatus.WAITING
+        }
+        return HudState(source, status, dataFresh = status == HudStatus.LIVE,
+            rpm = value(Signal.RPM)?.toFloat(), speed = value(Signal.SPEED), pedal = value(Signal.PEDAL)?.toFloat())
+    }
     val frame = can.latest?.takeIf { communication == CommunicationMode.CAN }
-    val values = frame?.let { Rx8CanDecoder().decode(it) }
-    if (values == null) return HudState(source, HudStatus.WAITING)
+    val rpmValue = vehicle[Signal.RPM]
+    val speedValue = vehicle[Signal.SPEED]
+    val pedalValue = vehicle[Signal.PEDAL]
+    // Preserve Classic's last sample with the original stale banner.
+    val values = if (rpmValue != null && speedValue != null && pedalValue != null)
+        Rx8CanValues(rpmValue.toFloat(),speedValue,pedalValue.toFloat())
+    else frame?.let { can.values ?: Rx8CanDecoder().decode(it) }
+    if (frame == null || values == null) return HudState(source, HudStatus.WAITING)
     val age = (nowNs - frame.receivedNs).coerceAtLeast(0)
     val fresh = nowNs >= frame.receivedNs && age < HUD_STALE_NS
     val stale = nowNs < frame.receivedNs || hudDisplayStale == true || age >= HUD_STALE_NS + HUD_STALE_DELAY_NS
