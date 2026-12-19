@@ -36,7 +36,7 @@ fun HudPages(data: DashboardState, owner: ObdController, exit: () -> Unit, refre
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         HorizontalPager(pager,Modifier.fillMaxSize()) { index ->
             when (HudPage.entries[index]) {
-                HudPage.Classic -> HudScreen(data,exit,owner::startCanLive,owner::stopCanLive,refresh,owner::startDemo)
+                HudPage.Classic -> HudScreen(data,exit,owner::startCanLive,owner::stopCanLive,refresh,owner::startDemo,owner.target)
                 HudPage.Telemetry -> Telemetry(data,exit,owner::disconnect)
             }
         }
@@ -88,7 +88,8 @@ private fun Telemetry(data: DashboardState, exit: () -> Unit, stop: () -> Unit) 
 }
 
 @Composable
-fun LiveRows(data: DashboardState) {
+fun LiveRows(data: DashboardState, selected: CanFilter) {
+    CanProfileInfo(data,selected,false)
     Text("推定ギア   ${data.vehicle.gear ?: "--"}", color=mint,fontSize=22.sp)
     Signal.entries.forEach { key ->
         val r = data.vehicle.readings[key]
@@ -97,7 +98,7 @@ fun LiveRows(data: DashboardState) {
                 Text(key.title,color=Color.White)
                 Text("${r?.value.display(2)} ${key.unit}",color=mint,fontWeight=FontWeight.Bold)
             }
-            Text("${r?.source ?: "--"}  ${r?.code ?: "--"}   ${r?.status ?: Validity.OFFLINE}   ${r?.verification ?: "--"}",
+            Text("${r?.source ?: "--"}  ${r?.code ?: "--"}   ${(r?.status ?: Validity.OFFLINE).description}   ${r?.verification ?: "--"}",
                 color=grey,fontSize=12.sp)
             Text("${r?.hz.display(2)} Hz    ${r?.ageMs ?: "--"} ms 前",color=grey,fontSize=12.sp)
         }
@@ -119,7 +120,6 @@ fun <T> Choices(items: List<T>, value: T, name: (T) -> String, select: (T) -> Un
 @Composable
 fun SettingsPane(owner: ObdController, data: DashboardState) {
     val prefs = owner.prefs
-    var filter by remember { mutableStateOf(owner.target) }
     var adapter by remember { mutableStateOf(prefs.getString("adapter",null)) }
     var indicator by remember { mutableStateOf(prefs.getBoolean("indicator",true)) }
     Text("Bluetooth アダプター")
@@ -131,7 +131,7 @@ fun SettingsPane(owner: ObdController, data: DashboardState) {
     Choices(PollingMode.entries,data.mode,{ it.label },owner::selectMode)
     Choices(AdaptiveTiming.entries,data.timing,{ it.name },owner::selectTiming)
     Text("CAN フィルター · 次回開始時に適用")
-    Choices(CanFilter.entries,filter,{ it.label }) { filter = it; owner.target = it }
+    ProfileSelector(owner)
     Text("HUD ページ表示")
     Switch(checked=indicator,onCheckedChange={ indicator=it; prefs.edit { putBoolean("indicator",it) } })
     Text("RX-8 Type S · 6MT  /  ${if(owner.drive.correction==1.0) "未校正" else "補正あり"}", color=mint)
@@ -166,11 +166,75 @@ fun SettingsPane(owner: ObdController, data: DashboardState) {
     Text(result)
 }
 
-fun DashboardState.summaryCsv(): String {
-    val s = can.summary
-    return "phase,seconds,retries,timeouts,stalls,parse_errors,valid,invalid,can_id,count,hz\r\n" +
-        s.counts.ifEmpty { mapOf(-1 to 0L) }.map { (id,n) ->
-            csvCells(listOf(link.phase,link.elapsedSec,link.retries,link.timeouts,link.stalls,link.parseErrors,
-                s.frames,s.invalid,if(id<0) "" else id.toString(16),n,if(s.seconds>0) n/s.seconds else null))
-        }.joinToString("\r\n")
+
+private val Validity.description: String get() = when(this) {
+    Validity.WAITING -> "未受信"
+    Validity.STALE -> "期限切れ"
+    Validity.UNSUPPORTED -> "信号未対応"
+    Validity.EXCLUDED -> "監視対象外"
+    Validity.DECODE_ERROR -> "デコードエラー"
+    Validity.ERROR -> "通信エラー"
+    else -> name
+}
+
+@Composable
+private fun ProfileSelector(owner: ObdController) {
+    var selection by remember { mutableStateOf(owner.target) }
+    var custom by remember {
+        mutableStateOf(if (selection.name == "CUSTOM") selection.ids
+            else CanFilter.restore("CUSTOM",owner.prefs.getString("customIds",null)).ids)
+    }
+    var blocked by remember { mutableStateOf("") }
+    fun choose(next: CanFilter) {
+        if (!next.enabled) {
+            blocked = next.description + "\n選択は変更していません"
+            return
+        }
+        blocked = ""
+        selection = next
+        owner.target = next
+        if (next.name == "CUSTOM") custom = next.ids
+    }
+    val profiles = remember(custom) { CanFilter.presets + CanFilter.custom(custom) }
+    Choices(profiles,selection,{ it.label },::choose)
+    if (selection.name == "CUSTOM") {
+        CanFilter.supported.chunked(4).forEach { row ->
+            Row(horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+                row.forEach { id ->
+                    val on = id in custom
+                    FilterChip(selected=on,enabled=!on || custom.size>1,onClick={
+                        choose(CanFilter.custom(if (on) custom-id else custom+id))
+                    }, label={ Text(id.canHex()) })
+                }
+            }
+        }
+    }
+    Text(selection.description,color=mint,fontSize=14.sp)
+    if (blocked.isNotEmpty()) Text(blocked,color=Color(0xFFFFBE55))
+}
+
+@Composable
+fun CanProfileInfo(data: DashboardState, selected: CanFilter, details: Boolean) {
+    val s = if (details) data.can.summary else data.can.live
+    val t = s.traffic
+    val filter = t.filter
+    if (filter == null || selected != filter) Text("次回 CAN · " + selected.description,color=grey,fontSize=13.sp)
+    if (filter == null) return
+    Text((if(data.can.live.traffic.filter == null) "前回 " else "監視中 ") + filter.description,color=mint,fontSize=14.sp)
+    Text("受信 ID  ${t.observed.idList().ifEmpty { "--" }}",color=grey,fontSize=13.sp)
+    if (!details) return
+    Text("全受信 ${t.received} · ${s.allHz.display()} Hz    RPM ${s.rpmHz.display()} Hz\n" +
+        "SPP ${t.bytes} B · ${(if(s.seconds>0) t.bytes/s.seconds else null).display(0)} B/s\n" +
+        "有効 ${s.frames}  対象外 ${t.discarded}  範囲外 ${t.violations}  BUFFER FULL ${t.bufferFull}\n" +
+        "最終受信は端末起動後の秒数。欠落数は計測不可。",color=grey,fontSize=13.sp)
+    var showExcluded by remember(filter) { mutableStateOf(false) }
+    if (t.discarded > 0) TextButton(onClick={ showExcluded = !showExcluded }) {
+        Text(if(showExcluded) "対象外 ID を折りたたむ" else "対象外 ID の内訳を表示")
+    }
+    t.byId.toSortedMap().forEach { (id,row) ->
+        if (row.discarded > 0 && !showExcluded) return@forEach
+        Text("0x${id.canHex()}  ${row.state.description}   ${row.received} 件   ${row.hz.display(2)} Hz\n" +
+            "最終 ${row.lastNs?.div(1e9).display(3)} s   周期 ${row.periodMs.display()} / 最大 ${row.maxGapMs.display()} ms\n" +
+            "不正 ${row.malformed}   破棄 ${row.discarded}   範囲外 ${row.violations}",fontSize=13.sp)
+    }
 }

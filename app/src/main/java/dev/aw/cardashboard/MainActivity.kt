@@ -165,7 +165,7 @@ private fun DashboardScreen(controller: ObdController, setHudFullscreen: (Boolea
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.weight(1f)) {
                 Text("RX-8 DASHBOARD", fontWeight = FontWeight.Black, fontSize = 25.sp, color = Color.White)
-                Text("VP11  /  ELM327  /  v0.4.7", fontSize = 12.sp, color = Muted)
+                Text("VP11  /  ELM327  /  v0.4.8", fontSize = 12.sp, color = Muted)
             }
             Text(if (data.demo) "DEMO" else if (data.connected) "LIVE" else "OFFLINE",
                 color = if (data.demo) Color(0xFFFFBE55) else if (data.connected) Accent else Muted,
@@ -179,7 +179,7 @@ private fun DashboardScreen(controller: ObdController, setHudFullscreen: (Boolea
         }
         if (data.communication == CommunicationMode.CAN) Text("CAN · 未検証の参考値", color=Accent)
         if (page == 5) {
-            LiveRows(data)
+            LiveRows(data,controller.target)
             return@Column
         }
         if (page == 0 || page == 6) {
@@ -203,9 +203,8 @@ private fun DashboardScreen(controller: ObdController, setHudFullscreen: (Boolea
             val link=data.link
             val stats=data.can.summary
             Text("${link.phase} · ${link.elapsedSec}s · 再接続 ${link.retries}\nSTALLED ${link.stalls}   TIMEOUT ${link.timeouts}   PARSE ${link.parseErrors}\n正常 ${stats.frames}   不正 ${stats.invalid}   ${link.lastFault}",color=Muted)
-            stats.counts.forEach { (id,count) ->
-                Text("0x%03X   %d frames   %.2f Hz".format(id,count,count/stats.seconds.coerceAtLeast(.001)))
-            }
+            if (data.canLiveRequested) Button(onClick=controller::stopCanLive) { Text("CAN 監視停止") }
+            CanProfileInfo(data,controller.target,true)
             val tabs=listOf("OBD2 計測","CAN Lab / RAW","アダプター")
             Choices(tabs,tabs[diagnostics],{it}) { diagnostics=tabs.indexOf(it) }
             when(diagnostics) {
@@ -251,7 +250,8 @@ private fun DashboardScreen(controller: ObdController, setHudFullscreen: (Boolea
         }
         labDevice?.let { address ->
             AlertDialog(onDismissRequest={labDevice=null},title={Text("CAN Lab · 隔離ベンチ限定")},
-                text={Column {
+                text={Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Text(controller.target.description)
                     Text("送信・ACK抑止未検証。実車で使用しないでください。受信途絶・異常時は停止します。")
                     if(!unlimited) Choices(listOf(5,15,30,0),duration,{if(it==0) "無制限" else "${it}s"}) { duration=it }
                     else Text("無制限の実験です。手動停止が必要です。")
@@ -266,7 +266,7 @@ private fun DashboardScreen(controller: ObdController, setHudFullscreen: (Boolea
         if(page==0) Card(colors = CardDefaults.cardColors(containerColor = Panel)) {
             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 if(selection==PreferenceMode.LIVE) Text("CAN Live · 独立解析器による検証登録が必要です。未登録機器は開始不可。")
-                if(selection!=PreferenceMode.OBD2) Text("対象 ID  ${controller.target.label} · 変更前に切断")
+                if(selection!=PreferenceMode.OBD2) Text(controller.target.description)
                 Text("接続", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 18.sp)
                 Text(data.status, color = if (data.connected) Accent else Muted)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -427,37 +427,37 @@ private fun CanPane(data: DashboardState, controller: ObdController) {
     var confirmExperiment by remember { mutableStateOf(false) }
     if (confirmExperiment) AlertDialog(onDismissRequest = { confirmExperiment = false },
         title = { Text("CAN実験モード・毎回確認") },
-        text = { Text("このアダプターのCANサイレント監視動作は未検証です。ATMAはCAN監視コマンドですが、互換ファームウェアによるACK等の送信有無は保証されません。実車CAN通信へ影響する可能性があります。隔離ベンチ限定です。実車では使用しないでください。") },
+        text = { Text(controller.target.description + "\nこのアダプターのCANサイレント監視動作は未検証です。ATMAはCAN監視コマンドですが、互換ファームウェアによるACK等の送信有無は保証されません。実車CAN通信へ影響する可能性があります。隔離ベンチ限定です。実車では使用しないでください。") },
         confirmButton = { Button(onClick = { confirmExperiment = false; controller.startCanExperiment() }) { Text("確認して5秒間の実験開始") } },
         dismissButton = { TextButton(onClick = { confirmExperiment = false }) { Text("キャンセル") } })
     Button(onClick = { confirmExperiment = true }, enabled = data.bluetoothConnected && data.diagnostic.ecuVerified &&
         !data.busy && !data.diagnostic.running && data.communication == CommunicationMode.OBD) { Text("CAN実験モード（最大5秒）") }
     OutlinedButton(onClick = controller::disconnect, enabled = data.communication == CommunicationMode.CAN) { Text("監視停止") }
-    Text("選択: ${data.communication} / ${data.status}\n未接続の場合は下の機器一覧から接続してください。", color = Muted)
+    Text("選択: ${data.communication} / ${data.status}\n接続は Dashboard から行えます。", color = Muted)
     val s = data.can.live
     Text("監視経過 ${number(s.seconds)}秒 / ${data.status}",color=Accent)
     Text(data.diagnostic.results.filter { it.command.startsWith("ATC") }.joinToString("\n") { "${it.command}: ${it.support.label} / ${it.kind}" }, color = Muted)
-    Text("ATMA: ${data.can.result?.info?.atma ?: if (data.can.running) "監視中（未対応応答なし）" else "未検証"}", color = Muted)
-    Text("ID ${data.can.latest?.id?.toString(16) ?: "--"} / DLC ${data.can.latest?.data?.size ?: "--"}\n" +
-        "スマホ到着Hz（監視開始からの平均） ${number(s.hz)}\n" +
+    Text("ATMA: ${if(data.can.live.traffic.filter != null) "監視中" else data.can.result?.info?.atma ?: "未検証"}", color = Muted)
+    Text("RPM ID 201 / DLC ${data.can.latest?.data?.size ?: "--"}\n" +
+        "対象フレーム到着Hz（平均） ${number(s.hz)}\n" +
         "RPM値変化Hz ${number(s.rpmChangedHz)}\n" +
         "到着間隔 最新 ${number(s.latestMs)} / 平均 ${number(s.meanMs)} ms\n" +
         "最小 ${number(s.minMs)} / 最大 ${number(s.maxMs)} / P95 ${number(s.p95Ms)} ms\n" +
         "標準偏差 ${number(s.stddevMs)} ms\n" +
         "フレーム ${s.frames} / 不正 ${s.invalid} / 通信エラー ${s.errors}", color = Color.White)
-    Text("解析: " + if (!data.connected || data.can.values == null) "無効／未受信／期限切れ" else
+    Text("解析: " + if (!data.connected || data.vehicle[Signal.RPM] == null || data.can.values == null) "無効／未受信／期限切れ" else
         "候補（未検証） RPM ${data.can.values.rpm} / 車速 ${number(data.can.values.speedKmh)} km/h", color = Accent)
     Text("参考式: BE[0..1]/4 rpm、(BE[4..5]-10000)/100 km/h\n" +
         "到着周期はCANバス上の送信周期とは異なる場合があります。値変化Hzは同じRPMの繰返しを数えません。\n" +
         "P95は1ms切上げヒストグラム（60秒以上は最終bin）。欠損数はシーケンス番号がないため推定しません。", color = Muted, fontSize = 12.sp)
-    Text("実験開始時にRAWフレームHzの計測を自動開始し、監視停止時に確定します。", color = Muted)
+    Text("時間指定の実験では RAW を記録します。無制限監視は診断 CSV で集計を保存できます。", color = Muted)
     data.can.result?.let { result ->
-        Text("${result.date} / ${result.reason}\n${number(result.stats.seconds)}秒 / ${result.stats.frames}枚 / " +
+        Text("${result.stats.traffic.filter?.label.orEmpty()} · ${result.date} / ${result.reason}\n${number(result.stats.seconds)}秒 / ${result.stats.frames}枚 / " +
             "${number(result.stats.hz)}Hz\n平均 ${number(result.stats.meanMs)} / P95 ${number(result.stats.p95Ms)} / 最大 ${number(result.stats.maxMs)} ms\n" +
             "不正 ${result.stats.invalid} / エラー ${result.stats.errors}", color = Accent)
-        if (result.stats.frames == 0L) Text("受信ゼロ: ${result.info.atma}。ATMA開始後に0枚でも非対応とは断定できません。フィルタ設定、IG ON・エンジン停止時の0x201送信有無、Bluetooth受信・パーサー、その他通信異常を確認してください。", color = Accent)
-        OutlinedButton(onClick = { csv = result.csv(); save.launch("CarDashBoard-CAN-v0.3.2-summary.csv") }) { Text("CAN結果CSV保存") }
-        OutlinedButton(onClick = { csv = result.rawCsv(); save.launch("CarDashBoard-CAN-v0.3.2-raw.csv") }) { Text("RAW CSV保存（最大10000行）") }
+        if (result.stats.frames == 0L) Text("受信ゼロ: ${result.info.atma}。ATMA開始後に0枚でも非対応とは断定できません。フィルタ設定、隔離ベンチ側の対象ID送信有無、Bluetooth受信・パーサー、その他通信異常を確認してください。", color = Accent)
+        OutlinedButton(onClick = { csv = result.csv(); save.launch("CarDashBoard-CAN-v0.4.8-summary.csv") }) { Text("CAN結果CSV保存") }
+        OutlinedButton(onClick = { csv = result.rawCsv(); save.launch("CarDashBoard-CAN-v0.4.8-raw.csv") }) { Text("RAW CSV保存（最大10000行）") }
     }
     Text("RAW（単調増加ns、直近35行）\n" + data.can.raw.joinToString("\n"), color = Muted, fontSize = 11.sp)
     data.can.result?.rows?.lastOrNull()?.let { Text("最終RAW: ${it.ns} ${it.raw}", color = Muted, fontSize = 11.sp) }

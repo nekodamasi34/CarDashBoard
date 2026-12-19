@@ -36,7 +36,7 @@ import kotlin.math.roundToInt
 @Composable
 fun HudScreen(data: DashboardState, onExit: () -> Unit = {},
     onStart: (String, Int?, Boolean) -> Unit = { _, _, _ -> }, onStop: () -> Unit = {},
-    onRefresh: () -> Unit = {}, onDemo: () -> Unit = {}) {
+    onRefresh: () -> Unit = {}, onDemo: () -> Unit = {}, filter: CanFilter = CanFilter.ENGINE) {
     var now by remember { mutableLongStateOf(SystemClock.elapsedRealtimeNanos()) }
     LaunchedEffect(Unit) {
         while (true) { now = SystemClock.elapsedRealtimeNanos(); delay(100) }
@@ -48,6 +48,7 @@ fun HudScreen(data: DashboardState, onExit: () -> Unit = {},
     if (setup) AlertDialog(onDismissRequest = { setup = false }, title = { Text("CAN Lab · 隔離ベンチ限定") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text(filter.description)
                 Text("VP11の送信・ACK抑止は未確認です。車両のCAN通信に影響する可能性があります。ATCSM1の応答やATMA受信だけでは証明できません。実車で使用しないでください。終了後に自動再開しません。")
                 Row { CanLiveSafety.validationSeconds.forEach { duration ->
                     TextButton(onClick = { seconds = duration }) { Text(if (seconds == duration) "[$duration 秒]" else "$duration 秒") }

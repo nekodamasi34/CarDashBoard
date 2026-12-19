@@ -35,6 +35,11 @@ object CanSignals {
         CanSignal(key,0x4B0,2*i,16,.01,-100.0)
     }
     private val groups = definitions.groupBy { it.id }
+    val ttlMs = groups.mapValues { (_, signals) -> signals.minOf { it.key.ttlMs } }
+    val codes = definitions.associate { it.key to "0x${it.id.canHex()}" }
+    fun invalidate(id: Int, now: Long, repository: VehicleDataRepository) {
+        groups[id]?.forEach { repository.put(it.key,null,now) }
+    }
     fun decode(frame: CanFrame, accept: (Signal,Double) -> Unit): Boolean {
         val group = groups[frame.id] ?: return false
         if (frame.data.size !in group.first().dlc || frame.data.any { it !in 0..255 }) return false

@@ -1,7 +1,9 @@
 package dev.aw.cardashboard
 
+private val byteHex = Array(256) { it.toString(16).uppercase().padStart(2,'0') }
+
 data class CanFrame(val id: Int, val data: List<Int>, val receivedNs: Long) {
-    val hex get() = data.joinToString(" ") { "%02X".format(it) }
+    val hex get() = data.joinToString(" ") { byteHex[it] }
 }
 
 /** ELM 11-bit headers, with or without spaces and optional single-nibble DLC. */

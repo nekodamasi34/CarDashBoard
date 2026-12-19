@@ -38,6 +38,7 @@ fun DashboardState.toHudState(nowNs: Long): HudState {
         return HudState(source, status, dataFresh = status == HudStatus.LIVE,
             rpm = value(Signal.RPM)?.toFloat(), speed = value(Signal.SPEED), pedal = value(Signal.PEDAL)?.toFloat())
     }
+    if (vehicle.readings[Signal.RPM]?.status == Validity.DECODE_ERROR) return HudState(source,HudStatus.ERROR)
     val frame = can.latest?.takeIf { communication == CommunicationMode.CAN }
     val rpmValue = vehicle[Signal.RPM]
     val speedValue = vehicle[Signal.SPEED]
@@ -51,5 +52,5 @@ fun DashboardState.toHudState(nowNs: Long): HudState {
     val fresh = nowNs >= frame.receivedNs && age < HUD_STALE_NS
     val stale = nowNs < frame.receivedNs || hudDisplayStale == true || age >= HUD_STALE_NS + HUD_STALE_DELAY_NS
     return HudState("CAN", if (stale) HudStatus.STALE else HudStatus.LIVE,
-        values, frame.receivedNs, age, can.live.hz, fresh, !fresh && !stale)
+        values, frame.receivedNs, age, can.live.rpmHz, fresh, !fresh && !stale)
 }

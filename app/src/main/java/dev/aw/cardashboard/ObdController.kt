@@ -23,7 +23,6 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
-import kotlin.math.sin
 
 data class PairedDevice(val name: String, val address: String)
 data class DashboardState(
@@ -81,8 +80,15 @@ class ObdController(private val context: Context) {
     private val hudReception = HudReception()
     @Volatile private var liveSession: CanLiveSession? = null
     private val watchdog = CanWatchdog()
-    var target = CanFilter.entries.firstOrNull { it.name == prefs.getString("filter", null) } ?: CanFilter.ENGINE
-        set(value) { field = value; prefs.edit { putString("filter", value.name) } }
+    var target = CanFilter.restore(prefs.getString("filter",null),prefs.getString("customIds",null))
+        set(value) {
+            require(value.enabled)
+            field = value
+            prefs.edit {
+                putString("filter",value.name)
+                if (value.name == "CUSTOM") putString("customIds",value.ids.joinToString(",") { it.canHex() })
+            }
+        }
     fun startOfficial(address: String) {
         if (CanLiveSafety.registered(address, target) && !monitoring && !state.value.busy && liveSession == null)
             connect(address, CanLiveSession(null, officialAddress = address, filter = target))
@@ -135,11 +141,11 @@ class ObdController(private val context: Context) {
                         current.communicationError != null)
                     val can = canBenchmarks.snapshot(now)
                     if (monitoring) {
-                        val alive = current.communicationError == null && !manualStop && can.latest?.receivedNs?.let { now - it in 0 until HUD_STALE_NS } == true
+                        val alive = vehicle.readings.values.any { it.status == Validity.LIVE }
                         _state.update { it.copy(vehicle = vehicle, can = can, hudDisplayStale = hudReception.tick(now), connected = alive, busy = false,
-                            rpm = if (alive) can.values?.rpm else null,
-                            speedKmh = if (alive) can.values?.speedKmh?.toInt() else null,
-                            coolantC = vehicle[Signal.COOLANT]?.toInt(), rpmHz = vehicle.readings[Signal.RPM]?.hz?.toFloat(),
+                            rpm = vehicle[Signal.RPM]?.toFloat(),
+                            speedKmh = vehicle[Signal.SPEED]?.toInt(),
+                            coolantC = vehicle[Signal.COOLANT]?.toInt(), rpmHz = vehicle[Signal.RPM]?.let { can.live.rpmHz.toFloat() },
                             rpmResponseMs = null, rpmAverageMs = null,
                             status = if (alive) "CAN監視中（参考値）" else "CAN受信待ち／データ無効") }
                     } else {
@@ -271,25 +277,19 @@ class ObdController(private val context: Context) {
         if (monitoring) { log("CAN監視を停止してからデモを開始してください"); return }
         stopCurrent()
         val id = session
-        _state.update { fresh(it).copy(status = "デモモード（実車ではない）", demo = true, rpm = 1200f, speedKmh = 0, coolantC = 80) }
-        synchronized(lock) { repository.reset(Source.DEMO,
-            listOf(Signal.RPM,Signal.SPEED,Signal.PEDAL,Signal.COOLANT).associateWith { "SIM" }) }
+        _state.update { fresh(it).copy(status = "デモモード（実車ではない）", demo = true, communication = CommunicationMode.OBD) }
+        synchronized(lock) { repository.reset(Source.DEMO, DemoTelemetry.codes) }
         log("デモモード開始")
         operation = scope.launch {
             val start = SystemClock.elapsedRealtime()
             while (isActive && id == session) {
                 val seconds = (SystemClock.elapsedRealtime() - start) / 1000.0
-                val values = Rx8CanValues((4800 + 4400 * sin(seconds * .55)).toFloat(),
-                    (50 + 32 * sin(seconds * .24)).coerceAtLeast(0.0), (50 + 50 * sin(seconds * .85)).toFloat())
                 val now = SystemClock.elapsedRealtimeNanos()
-                val coolant = 83 + ((seconds / 7) % 11).toInt()
                 synchronized(lock) { if (id == session) {
-                    repository.put(Signal.RPM, values.rpm.toDouble(), now)
-                    repository.put(Signal.SPEED, values.speedKmh, now)
-                    repository.put(Signal.PEDAL, values.acceleratorPercent.toDouble(), now)
-                    repository.put(Signal.COOLANT, coolant.toDouble(), now)
-                    publish(id) { it.copy(rpm = values.rpm, speedKmh = values.speedKmh.toInt(),
-                        coolantC = coolant, demoHud = values, demoUpdatedNs = now) }
+                    val values = DemoTelemetry.update(repository,drive,seconds,now)
+                    val vehicle = repository.snapshot(now,true,false)
+                    publish(id) { it.copy(vehicle = vehicle, rpm = values.rpm, speedKmh = values.speedKmh.toInt(),
+                        coolantC = vehicle[Signal.COOLANT]?.toInt(), demoHud = values, demoUpdatedNs = now) }
                 } }
                 delay(50)
             }
@@ -417,8 +417,7 @@ class ObdController(private val context: Context) {
             synchronized(lock) { if (id == session) repository.reset(if (liveSession != null) Source.CAN else Source.OBD2) }
             publish(id) { it.copy(bluetoothConnected = true, communicationError = null, status = "ELM327初期化中…") }
             synchronized(lock) { if (id == session) lastPid.clear() }
-            val filterIds = liveSession?.filter?.ids ?: CanFilter.ENGINE.ids
-            reader = launch(Dispatchers.IO) { readPrompts(local.inputStream, replies, id, filterIds) }
+            reader = launch(Dispatchers.IO) { readPrompts(local.inputStream, replies, id) }
             var receivedNs = 0L
             var decodedPid: Double? = null
             suspend fun command(text: String, timeoutMs: Long): String {
@@ -526,7 +525,7 @@ class ObdController(private val context: Context) {
                 canBenchmarks.experimentInfo = info
                 monitorFailure = null
                 stoppingMonitor = false
-                canBenchmarks.connected(SystemClock.elapsedRealtimeNanos())
+                canBenchmarks.connected(SystemClock.elapsedRealtimeNanos(), selection)
                 hudReception.reset()
                 synchronized(lock) {
                     if (id != session) throw CancellationException()
@@ -663,13 +662,16 @@ class ObdController(private val context: Context) {
         }
     }
 
-    private suspend fun readPrompts(input: InputStream, replies: Channel<Reply>, id: Int, filterIds: Set<Int>) {
+    private suspend fun readPrompts(input: InputStream, replies: Channel<Reply>, id: Int) {
         val bytes = ByteArray(256)
         val framer = ElmFramer()
         try {
             while (currentCoroutineContext().isActive) {
                 val count = input.read(bytes)
-                if (monitoring && id == session) watchdog.lastRead = SystemClock.elapsedRealtimeNanos()
+                if (monitoring && id == session && count > 0) {
+                    watchdog.lastRead = SystemClock.elapsedRealtimeNanos()
+                    canBenchmarks.bytes(watchdog.lastRead,count)
+                }
                 if (count < 0) throw IOException("Bluetooth接続が切断されました")
                 for (i in 0 until count) {
                     if (!BluetoothRecovery.accepts(session, id)) return
@@ -681,7 +683,7 @@ class ObdController(private val context: Context) {
                             canBenchmarks.rawRow(SystemClock.elapsedRealtimeNanos(), promptRaw, null)
                             sessionLog(id, "CAN終端 RAW=$promptRaw >")
                             MonitorLine.error(promptRaw, false)?.let {
-                                if (monitorFailure == null) canBenchmarks.error(SystemClock.elapsedRealtimeNanos())
+                                if (monitorFailure == null) canBenchmarks.adapterError(SystemClock.elapsedRealtimeNanos(),it)
                                 monitorFailure = it
                                 canBenchmarks.experimentInfo = canBenchmarks.experimentInfo.copy(atma = it)
                             }
@@ -699,23 +701,23 @@ class ObdController(private val context: Context) {
                                 canBenchmarks.rawRow(now, line, null)
                                 sessionLog(id, "CAN異常 RAW=$line / $failure")
                                 publish(id) { it.copy(communicationError = failure) }
-                                if (monitorFailure == null) canBenchmarks.error(now)
+                                if (monitorFailure == null) canBenchmarks.adapterError(now,failure)
                                 monitorFailure = failure
                                 canBenchmarks.experimentInfo = canBenchmarks.experimentInfo.copy(atma = failure)
                             } else if (!MonitorLine.ignored(line, stoppingMonitor)) {
-                                val frame = CanFrameParser.parse(line, now)
-                                synchronized(lock) { if (id == session) {
-                                    canBenchmarks.rawRow(now, line, frame)
-                                    if (frame != null && frame.id !in filterIds) {
-                                        monitorFailure = "CAN FILTER: unexpected ID ${frame.id.toString(16)}"
-                                        canBenchmarks.error(now)
-                                    } else if (frame != null && CanSignals.decode(frame) { key, value -> repository.put(key,value,now) }) {
-                                        watchdog.lastFrame = now
-                                        canBenchmarks.record(frame)
-                                        if (frame.id == 0x201) hudReception.received(now)
-                                    } else {
-                                        canBenchmarks.invalid(now)
-                                        stats = stats.copy(parseErrors = stats.parseErrors + 1)
+                                synchronized(lock) { if (id == session && monitoring && monitorFailure == null) {
+                                    when (canBenchmarks.ingest(line,now,repository)) {
+                                        FrameRoute.ENGINE -> {
+                                            watchdog.lastFrame = now
+                                            hudReception.received(now)
+                                        }
+                                        FrameRoute.SIGNALS -> watchdog.lastFrame = now
+                                        FrameRoute.EXCLUDED -> Unit
+                                        FrameRoute.MALFORMED -> stats = stats.copy(parseErrors = stats.parseErrors + 1)
+                                        FrameRoute.FILTER_FAULT -> {
+                                            monitorFailure = "CAN FILTER: unexpected ID ${line.take(3)}"
+                                            publish(id) { it.copy(communicationError = monitorFailure) }
+                                        }
                                     }
                                 } }
                             }

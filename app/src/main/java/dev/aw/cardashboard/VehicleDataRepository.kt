@@ -1,6 +1,6 @@
 package dev.aw.cardashboard
 
-enum class Validity { LIVE, WAITING, STALE, UNSUPPORTED, ERROR, OFFLINE, DEMO }
+enum class Validity { LIVE, WAITING, STALE, UNSUPPORTED, EXCLUDED, DECODE_ERROR, ERROR, OFFLINE, DEMO }
 enum class Source { OBD2, CAN, DEMO }
 
 data class Reading(val value: Double?, val source: Source, val code: String, val ns: Long?,
@@ -53,7 +53,8 @@ class VehicleDataRepository {
             val status = when {
                 failed -> Validity.ERROR
                 !online -> Validity.OFFLINE
-                key in errors -> Validity.ERROR
+                key in errors -> if (source == Source.CAN) Validity.DECODE_ERROR else Validity.ERROR
+                source == Source.CAN && key !in codes && key in CanSignals.codes -> Validity.EXCLUDED
                 key !in codes -> Validity.UNSUPPORTED
                 sample == null -> Validity.WAITING
                 now < sample.ns || age!! >= key.ttlMs -> Validity.STALE
@@ -61,7 +62,7 @@ class VehicleDataRepository {
                 else -> Validity.LIVE
             }
             val valid = status == Validity.LIVE || status == Validity.DEMO
-            Reading(if (valid) sample?.value else null, source, codes[key] ?: "--",
+            Reading(if (valid) sample?.value else null, source, codes[key] ?: (if (source == Source.CAN) CanSignals.codes[key] else null) ?: "--",
                 sample?.ns, age, if (valid) sample?.hz else null, status)
         }
         return VehicleData(rows, estimator.estimate(now, rows[Signal.RPM], rows[Signal.SPEED]))

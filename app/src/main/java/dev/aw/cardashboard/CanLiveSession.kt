@@ -22,6 +22,7 @@ class CanLiveSession(val limitSeconds: Int?, val experimentalUnlimitedConsent: B
     val officialAddress: String? = null, val filter: CanFilter = CanFilter.ENGINE) {
     val official get() = officialAddress != null
     init {
+        require(filter.enabled) { "CAN filter too broad" }
         require(if (officialAddress != null) limitSeconds == null && !experimentalUnlimitedConsent &&
             CanLiveSafety.registered(officialAddress, filter)
         else CanLiveSafety.permits(limitSeconds, experimentalUnlimitedConsent))
@@ -45,14 +46,6 @@ internal class CanReceiveLifetime(private val seconds: Int?) {
         seconds?.let { now - start >= it * 1_000_000_000L } ?: false
     } ?: false
     fun receiving(now: Long) = startedNs != null && !expired(now)
-}
-
-enum class CanFilter(val label: String, val ids: Set<Int>) {
-    ENGINE("201", setOf(0x201)), PCM("420", setOf(0x420)),
-    CLUSTER("430", setOf(0x430)), AIR("250", setOf(0x250)),
-    STEERING("081", setOf(0x081)), BRAKE("292", setOf(0x292)),
-    WHEELS("4B0", setOf(0x4B0)), PAIR("420 + 430", setOf(0x420, 0x430));
-    val commands get() = if (this == PAIR) listOf("ATCF420", "ATCM7EF") else listOf("ATCRA$label")
 }
 
 internal data class ListenOnlyEvidence(val address: String, val firmware: String, val filter: CanFilter,
